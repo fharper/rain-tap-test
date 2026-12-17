@@ -1,0 +1,88 @@
+---
+name: Update the Homebrew Tap
+on:
+  release:
+    types: [released]
+
+permissions:
+  contents: read
+
+env:
+  TAP_REPO: homebrew-tap-test
+  CASK: Casks/rain.rb
+  ASSET: rain.app.zip
+
+jobs:
+  update-tap:
+    runs-on: ubuntu-latest
+    steps:
+
+      - name: Create a token for the tap
+        id: token
+        uses: actions/create-github-app-token@v3.4.0
+        with:
+          client-id: ${{ vars.TAP_APP_CLIENT_ID }}
+          private-key: ${{ secrets.TAP_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ env.TAP_REPO }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Download the release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$ASSET" --dir "$RUNNER_TEMP"
+
+      # Commit the new version, sha256 and download URL to a branch of the tap, then open a pull request
+      - name: Open a pull request in the tap
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          TAG: ${{ github.event.release.tag_name }}
+          RELEASE_URL: ${{ github.event.release.html_url }}
+        run: |
+          tap="$GITHUB_REPOSITORY_OWNER/$TAP_REPO"
+          name=$(basename "$CASK" .rb)
+          version="${TAG#v}"
+          prefix="${TAG%"$version"}"
+          sha256=$(sha256sum "$RUNNER_TEMP/$ASSET" | cut -d ' ' -f 1)
+          branch="update-$name-$version"
+
+          gh api "repos/$tap/contents/$CASK" > "$RUNNER_TEMP/cask.json"
+          jq -r .content "$RUNNER_TEMP/cask.json" | base64 -d > "$RUNNER_TEMP/old.rb"
+          sed -E \
+            -e "s/^  version \".*\"$/  version \"$version\"/" \
+            -e "s/^  sha256 \".*\"$/  sha256 \"$sha256\"/" \
+            -e "s|/releases/download/v?#\{version\}/|/releases/download/$prefix#{version}/|" \
+            "$RUNNER_TEMP/old.rb" > "$RUNNER_TEMP/new.rb"
+
+          if ! grep -q "^  version \"$version\"$" "$RUNNER_TEMP/new.rb" || ! grep -q "^  sha256 \"$sha256\"$" "$RUNNER_TEMP/new.rb"; then
+            echo "::error::Couldn't find the version or sha256 line in $CASK of $tap"
+            exit 1
+          fi
+
+          if cmp -s "$RUNNER_TEMP/old.rb" "$RUNNER_TEMP/new.rb"; then
+            echo "$tap already has $name $version"
+            exit 0
+          fi
+
+          if gh api "repos/$tap/branches/$branch" --silent 2> /dev/null; then
+            echo "::error::The branch $branch already exists in $tap. Merge or close its pull request, delete the branch, then re-run this job."
+            exit 1
+          fi
+
+          base=$(gh api "repos/$tap" --jq .default_branch)
+          base_sha=$(gh api "repos/$tap/git/ref/heads/$base" --jq .object.sha)
+          gh api "repos/$tap/git/refs" -f ref="refs/heads/$branch" -f sha="$base_sha" --silent
+          gh api -X PUT "repos/$tap/contents/$CASK" \
+            -f message="update $name to $version" \
+            -f content="$(base64 -w 0 "$RUNNER_TEMP/new.rb")" \
+            -f sha="$(jq -r .sha "$RUNNER_TEMP/cask.json")" \
+            -f branch="$branch" \
+            --silent
+          gh api "repos/$tap/pulls" \
+            -f title="update $name to $version" \
+            -f head="$branch" \
+            -f base="$base" \
+            -f body="Release: $RELEASE_URL" \
+            --jq .html_url
